@@ -1,0 +1,530 @@
+name: Export Nuitka ONNX Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Git tag to create or update for this release
+        required: true
+      refresh_weights:
+        description: Re-export ONNX weights instead of downloading cached ones
+        required: false
+        type: boolean
+        default: false
+      weights_tag:
+        description: Git tag that stores cached ONNX weight assets
+        required: false
+        default: onnx-weights-cache
+      release_name:
+        description: Release title
+        required: false
+        default: Cutie ONNX Nuitka Bundle
+      prerelease:
+        description: Mark the GitHub release as a prerelease
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
+  CUTIE_BASE_URL: https://github.com/hkchengrex/Cutie/releases/download/v1.0/cutie-base-mega.pth
+  RITM_URL: https://github.com/hkchengrex/Cutie/releases/download/v1.0/coco_lvis_h18_itermask.pth
+  SAM2_SMALL_CHECKPOINT: sam2.1_hiera_small.pt
+  SAM2_SMALL_URL: https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_small.pt
+
+jobs:
+  export-sam-weights:
+    name: Export SAM ONNX weights
+    if: ${{ inputs.refresh_weights }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install samexporter git+https://github.com/facebookresearch/segment-anything-2.git
+
+      - name: Download SAM2 checkpoint
+        run: |
+          mkdir -p weights
+          curl -L "$SAM2_SMALL_URL" -o "weights/$SAM2_SMALL_CHECKPOINT"
+
+      - name: Export SAM2 ONNX models
+        run: |
+          python -m samexporter.export_sam2 \
+            --checkpoint "weights/$SAM2_SMALL_CHECKPOINT" \
+            --output_encoder weights/sam2.1_hiera_small.encoder.onnx \
+            --output_decoder weights/sam2.1_hiera_small.decoder.onnx \
+            --model_type sam2.1_hiera_small
+
+      - name: Upload SAM weights artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sam-onnx-weights
+          path: |
+            weights/sam2.1_hiera_small.encoder.onnx
+            weights/sam2.1_hiera_small.decoder.onnx
+          if-no-files-found: error
+
+  export-cutie-weights:
+    name: Export Cutie ONNX weights
+    if: ${{ inputs.refresh_weights }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install torch torchvision onnx onnxruntime onnxscript
+
+      - name: Download Cutie checkpoints
+        run: |
+          mkdir -p weights
+          curl -L "$CUTIE_BASE_URL" -o weights/cutie-base-mega.pth
+          curl -L "$RITM_URL" -o weights/coco_lvis_h18_itermask.pth
+
+      - name: Export Cutie ONNX models
+        run: |
+          python -m scripts.export_onnx \
+            --output weights/cutie_image_encoder.onnx \
+            --weights weights/cutie-base-mega.pth \
+            --height 480 \
+            --width 864 \
+            --opset 18
+          python -m scripts.export_onnx_pipeline \
+            --weights weights/cutie-base-mega.pth \
+            --output-dir weights \
+            --use-dynamo \
+            --height 480 \
+            --width 864 \
+            --num-objects 1 \
+            --memory-frames 1
+          python -m scripts.export_ritm_onnx \
+            --weights weights/coco_lvis_h18_itermask.pth \
+            --output weights/ritm_no_brs.onnx \
+            --height 480 \
+            --width 864 \
+            --opset 18
+
+      - name: Upload Cutie weights artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutie-onnx-weights
+          path: weights
+          if-no-files-found: error
+
+  download-sam-weights:
+    name: Download cached SAM ONNX weights
+    if: ${{ !inputs.refresh_weights }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download cached SAM weights release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p cached-sam
+          gh release download "${{ inputs.weights_tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern sam-onnx-weights.zip \
+            --dir cached-sam
+
+      - name: Extract cached SAM weights
+        run: |
+          mkdir -p weights
+          unzip -o cached-sam/sam-onnx-weights.zip -d weights
+
+      - name: Upload SAM weights artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sam-onnx-weights
+          path: |
+            weights/sam2.1_hiera_small.encoder.onnx
+            weights/sam2.1_hiera_small.decoder.onnx
+          if-no-files-found: error
+
+  download-cutie-weights:
+    name: Download cached Cutie ONNX weights
+    if: ${{ !inputs.refresh_weights }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download cached Cutie weights release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p cached-cutie
+          gh release download "${{ inputs.weights_tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern cutie-onnx-weights.zip \
+            --dir cached-cutie
+
+      - name: Extract cached Cutie weights
+        run: |
+          mkdir -p weights
+          unzip -o cached-cutie/cutie-onnx-weights.zip -d weights
+
+      - name: Upload Cutie weights artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutie-onnx-weights
+          path: weights
+          if-no-files-found: error
+
+  publish-weights-cache:
+    name: Publish cached ONNX weights
+    if: ${{ inputs.refresh_weights }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs:
+      - export-sam-weights
+      - export-cutie-weights
+
+    steps:
+      - name: Download Cutie weights artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cutie-onnx-weights
+          path: weights
+
+      - name: Download SAM weights artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sam-onnx-weights
+          path: weights
+
+      - name: Create weight archives
+        run: |
+          mkdir -p release-assets
+          cd weights
+          zip -r ../release-assets/cutie-onnx-weights.zip \
+            cutie-base-mega.pth \
+            coco_lvis_h18_itermask.pth \
+            cutie_image_encoder.onnx \
+            cutie_memory_write.onnx \
+            cutie_read_decode.onnx \
+            ritm_no_brs.onnx
+          zip -r ../release-assets/sam-onnx-weights.zip \
+            sam2.1_hiera_small.encoder.onnx \
+            sam2.1_hiera_small.decoder.onnx
+
+      - name: Publish cached weight assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.weights_tag }}
+          target_commitish: ${{ github.sha }}
+          name: ONNX Weights Cache
+          prerelease: true
+          files: release-assets/*.zip
+          generate_release_notes: false
+  build-native:
+    name: Build ${{ matrix.label }}
+    if: >-
+      ${{
+        always() &&
+        !contains(needs.*.result, 'failure') &&
+        (
+          needs.export-sam-weights.result == 'success' ||
+          needs.download-sam-weights.result == 'success'
+        ) &&
+        (
+          needs.export-cutie-weights.result == 'success' ||
+          needs.download-cutie-weights.result == 'success'
+        )
+      }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    needs:
+      - export-sam-weights
+      - export-cutie-weights
+      - download-sam-weights
+      - download-cutie-weights
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu
+            runner: ubuntu-latest
+            archive_name: cutie-onnx-nuitka-ubuntu.zip
+          - label: windows
+            runner: windows-latest
+            archive_name: cutie-onnx-nuitka-windows.zip
+          - label: macos
+            runner: macos-latest
+            archive_name: cutie-onnx-nuitka-macos.zip
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download Cutie weights
+        uses: actions/download-artifact@v4
+        with:
+          name: cutie-onnx-weights
+          path: weights
+
+      - name: Download SAM weights
+        uses: actions/download-artifact@v4
+        with:
+          name: sam-onnx-weights
+          path: weights
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential patchelf
+
+      - name: Create virtual environment
+        shell: pwsh
+        run: |
+          python -m venv venv
+          if ($env:RUNNER_OS -eq "Windows") {
+            "PYTHON_BIN=$pwd/venv/Scripts/python.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "PIP_BIN=$pwd/venv/Scripts/pip.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            "PYTHON_BIN=$pwd/venv/bin/python" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "PIP_BIN=$pwd/venv/bin/pip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          & $env:PYTHON_BIN -m pip install --upgrade pip
+          & $env:PIP_BIN install -e .
+          & $env:PIP_BIN install torch torchvision onnx onnxruntime onnxscript nuitka
+
+      - name: Build Nuitka standalone bundle
+        shell: pwsh
+        run: |
+          $ortCapi = & $env:PYTHON_BIN -c "import onnxruntime, pathlib; print(pathlib.Path(onnxruntime.__file__).resolve().parent / 'capi')"
+
+          & $env:PYTHON_BIN -m nuitka interactive_demo_onnx.py `
+            --standalone `
+            --assume-yes-for-downloads `
+            --remove-output `
+            --enable-plugin=pyside6 `
+            --include-qt-plugins=platforminputcontexts `
+            --noinclude-qt-translations `
+            --nofollow-import-to=torch,torchvision,gui.main_controller,gui.click_controller,gui.interaction,gui.interactive_utils,gui.reader,gui.ritm,cutie.model,cutie.inference `
+            --include-data-dir=cutie/config=cutie/config `
+            --include-data-dir=weights=weights `
+            --include-data-files=gui/TIPS.md=gui/TIPS.md `
+            --include-data-dir="$ortCapi"=onnxruntime/capi `
+            --output-dir=build_nuitka_onnx `
+            --output-filename=cutie_onnx
+
+      - name: Create release archive
+        shell: pwsh
+        run: |
+          if (Test-Path "${{ matrix.archive_name }}") {
+            Remove-Item "${{ matrix.archive_name }}" -Force
+          }
+          Compress-Archive -Path build_nuitka_onnx -DestinationPath "${{ matrix.archive_name }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive_name }}
+          path: ${{ matrix.archive_name }}
+          if-no-files-found: error
+
+  build-arch:
+    name: Build archlinux
+    if: >-
+      ${{
+        always() &&
+        !contains(needs.*.result, 'failure') &&
+        (
+          needs.export-sam-weights.result == 'success' ||
+          needs.download-sam-weights.result == 'success'
+        ) &&
+        (
+          needs.export-cutie-weights.result == 'success' ||
+          needs.download-cutie-weights.result == 'success'
+        )
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    needs:
+      - export-sam-weights
+      - export-cutie-weights
+      - download-sam-weights
+      - download-cutie-weights
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download Cutie weights
+        uses: actions/download-artifact@v4
+        with:
+          name: cutie-onnx-weights
+          path: weights
+
+      - name: Download SAM weights
+        uses: actions/download-artifact@v4
+        with:
+          name: sam-onnx-weights
+          path: weights
+
+      - name: Build in Arch Linux container
+        run: |
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            archlinux:latest \
+            bash -lc '
+              set -euxo pipefail
+              pacman -Syu --noconfirm
+              pacman -S --noconfirm \
+                base-devel \
+                git \
+                libxcb \
+                patchelf \
+                python \
+                python-pip \
+                python-virtualenv
+              python -m venv uv-bootstrap
+              ./uv-bootstrap/bin/python -m pip install --upgrade pip
+              ./uv-bootstrap/bin/pip install uv
+              ./uv-bootstrap/bin/uv python install 3.10
+              ./uv-bootstrap/bin/uv venv --python 3.10 --seed venv
+              ./venv/bin/python --version
+              ./venv/bin/python -m pip install --upgrade pip
+              ./venv/bin/pip install -e .
+              ./venv/bin/pip install torch torchvision onnx onnxruntime onnxscript nuitka
+              ORT_CAPI=$(./venv/bin/python -c "import onnxruntime, pathlib; print(pathlib.Path(onnxruntime.__file__).resolve().parent / \"capi\")")
+              ./venv/bin/python -m nuitka interactive_demo_onnx.py \
+                --standalone \
+                --assume-yes-for-downloads \
+                --remove-output \
+                --enable-plugin=pyside6 \
+                --include-qt-plugins=platforminputcontexts \
+                --noinclude-qt-translations \
+                --nofollow-import-to=torch,torchvision,gui.main_controller,gui.click_controller,gui.interaction,gui.interactive_utils,gui.reader,gui.ritm,cutie.model,cutie.inference \
+                --include-data-dir=cutie/config=cutie/config \
+                --include-data-dir=weights=weights \
+                --include-data-files=gui/TIPS.md=gui/TIPS.md \
+                --include-data-dir="$ORT_CAPI"=onnxruntime/capi \
+                --output-dir=build_nuitka_onnx \
+                --output-filename=cutie_onnx
+            '
+
+      - name: Create release archive
+        shell: pwsh
+        run: |
+          if (Test-Path cutie-onnx-nuitka-archlinux.zip) {
+            Remove-Item cutie-onnx-nuitka-archlinux.zip -Force
+          }
+          Compress-Archive -Path build_nuitka_onnx -DestinationPath cutie-onnx-nuitka-archlinux.zip
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutie-onnx-nuitka-archlinux.zip
+          path: cutie-onnx-nuitka-archlinux.zip
+          if-no-files-found: error
+
+  publish-native-release:
+    name: Publish native release assets
+    runs-on: ubuntu-latest
+    needs:
+      - build-native
+    if: ${{ always() && needs.build-native.result == 'success' }}
+
+    steps:
+      - name: Download ubuntu archive
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          name: cutie-onnx-nuitka-ubuntu.zip
+
+      - name: Download windows archive
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          name: cutie-onnx-nuitka-windows.zip
+
+      - name: Download macos archive
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          name: cutie-onnx-nuitka-macos.zip
+
+      - name: Create or update GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ inputs.release_name }}
+          prerelease: ${{ inputs.prerelease }}
+          files: release-assets/*.zip
+          generate_release_notes: true
+
+  publish-arch-release:
+    name: Publish archlinux release asset
+    runs-on: ubuntu-latest
+    needs:
+      - build-arch
+      - publish-native-release
+    if: ${{ always() && needs.build-arch.result == 'success' && needs.publish-native-release.result == 'success' }}
+
+    steps:
+      - name: Download archlinux archive
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          name: cutie-onnx-nuitka-archlinux.zip
+
+      - name: Append archlinux asset to GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ inputs.release_name }}
+          prerelease: ${{ inputs.prerelease }}
+          files: release-assets/cutie-onnx-nuitka-archlinux.zip
